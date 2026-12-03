@@ -1,490 +1,249 @@
 "use client";
 
-import {
-  AnimatePresence,
-  motion,
-  useInView,
-  useReducedMotion,
-} from "framer-motion";
-import { Check, Radio, RotateCcw } from "lucide-react";
+import { useInView, useReducedMotion } from "framer-motion";
+import { Check, Pause, Play, RotateCcw, ScanLine, ShieldCheck } from "lucide-react";
+import Image from "next/image";
 import { useEffect, useRef, useState } from "react";
 import { cn } from "@/lib/cn";
-import { duration, ease } from "@/lib/motion";
+import unknownScene from "@/public/images/operations/side-yard-unknown.webp";
+import deliveryScene from "@/public/images/operations/side-yard-delivery.webp";
 
 type PathId = "delivery" | "unknown";
 
-interface PathScene {
-  id: PathId;
-  label: string;
-  /** Classification chip — the system's read of who triggered the camera. */
-  classification: string;
-  confidence: string;
-  /** Action card line 1 (system action) + line 2 (one-line reasoning). */
-  action: string;
-  reasoning: string;
-  /** Drives the resolved-state colour. ok = quiet/logged, warm = escalated. */
-  tone: "ok" | "warm";
-}
-
-const paths: readonly PathScene[] = [
-  {
-    id: "delivery",
-    label: "Delivery",
-    classification: "Delivery driver",
-    confidence: "94%",
-    action: "Logged. No alert sent.",
-    reasoning: "Matches scheduled FedEx window 2-4pm.",
-    tone: "ok",
-  },
-  {
-    id: "unknown",
+const paths = {
+  unknown: {
     label: "Unknown person",
     classification: "Unknown person",
     confidence: "87%",
-    action: "Owner notified. Dispatch armed.",
-    reasoning: "No scheduled access. After-hours.",
-    tone: "warm",
+    image: unknownScene,
+    alt: "A hooded person beside a warmly lit house on a side-yard path at night",
+    hour: "02",
+    action: "Owner notified. Response ready.",
+    reasoning: "No scheduled access. After-hours activity at the side entry.",
+    context: "No access window found",
+    result: "Alert delivered to owner",
   },
-] as const;
+  delivery: {
+    label: "Delivery",
+    classification: "Delivery driver",
+    confidence: "94%",
+    image: deliveryScene,
+    alt: "A delivery courier carrying a parcel beside the same house in daylight",
+    hour: "14",
+    action: "Logged. No alert sent.",
+    reasoning: "Parcel detected. Matches the scheduled delivery window, 2–4pm.",
+    context: "Delivery window matched",
+    result: "Event saved to activity log",
+  },
+} as const;
 
-// Phase timings (ms from run start). Mirrors PRD §7a: motion -> classifying ->
-// classification -> decision, the full story inside ~3 seconds.
-const PHASE_AT = [60, 1100, 2300, 3000] as const;
-// phase index: 0 motion, 1 classifying, 2 classified, 3 decided
+const LOOP_MS = 14000;
+const PHASE_AT = [500, 1700, 3100, 4700] as const;
+const STEPS = ["Motion", "Classify", "Context", "Respond"] as const;
 
-const FEED_TIMESTAMP = "02:14:07";
-const FEED_DATE = "MAY 28";
-
-/**
- * Operational Intelligence console. A purpose-built side-yard event visualization
- * plays beside the decision timeline. Auto-plays once on scroll-in, with a Replay
- * control and a Delivery / Unknown path toggle.
- *
- * Copy domain is governed by COPY_VOICE §9: the system speaks in fragments, the
- * word "AI" appears nowhere (including aria-labels), confidence is always a mono
- * percentage, and the Unknown path stays calm — colour shifts, pitch does not.
- *
- * Reduced motion -> the final decided state renders immediately, no timers, no
- * shimmer (DESIGN_MOTION reduced-motion contract).
- */
+/** A shared playback clock keeps the camera treatment and event log in sync. */
 export function OpsConsole() {
   const prefersReducedMotion = useReducedMotion();
+  const [mounted, setMounted] = useState(false);
+  const [motionRequested, setMotionRequested] = useState(false);
+  const reduceMotion = mounted && prefersReducedMotion && !motionRequested;
   const sectionRef = useRef<HTMLDivElement>(null);
-  const inView = useInView(sectionRef, { once: true, amount: 0.4 });
+  const inView = useInView(sectionRef, { amount: 0.15 });
+  const [pathId, setPathId] = useState<PathId>("unknown");
+  const [elapsed, setElapsed] = useState(0);
+  const [paused, setPaused] = useState(false);
+  const [pageVisible, setPageVisible] = useState(true);
+  const [readyPath, setReadyPath] = useState<PathId | null>(null);
+  const [imageError, setImageError] = useState(false);
+  const [imageAttempt, setImageAttempt] = useState(0);
 
-  const [pathId, setPathId] = useState<PathId>("delivery");
-  const [phase, setPhase] = useState(-1);
-  const [runId, setRunId] = useState(0);
-  const startedRef = useRef(false);
+  const path = paths[pathId];
+  const isWarm = pathId === "unknown";
+  const ready = readyPath === pathId && !imageError;
+  const playing = inView && pageVisible && ready && !paused && !reduceMotion;
+  const clock = reduceMotion ? PHASE_AT[3] : elapsed;
+  const phase = PHASE_AT.filter((at) => clock >= at).length - 1;
+  const classified = phase >= 2;
+  const decided = phase >= 3;
+  const timestamp = path.hour + ":14:" + String(7 + Math.floor(clock / 1000)).padStart(2, "0");
+  const toneText = isWarm ? "text-signal-warm" : "text-signal-ok";
+  const toneBorder = isWarm ? "border-signal-warm/45" : "border-signal-ok/40";
+  const toneBg = isWarm ? "bg-signal-warm/10" : "bg-signal-ok/10";
+  const trackingColor = classified ? (isWarm ? "#d39a4e" : "#5cc08e") : "#5fd6bb";
+  const status = !ready ? (imageError ? "Scene unavailable" : "Loading camera scene")
+    : decided ? path.result : classified ? path.context
+    : phase >= 1 ? "Analyzing person and access context" : phase >= 0 ? "Motion detected at side entry" : "Monitoring side entry";
 
-  const path = paths.find((p) => p.id === pathId) ?? paths[0];
-  const isWarm = path.tone === "warm";
-  // In reduced motion we hold the final state; otherwise gate on phase.
-  const reached = (p: number) => prefersReducedMotion || phase >= p;
-
-  // Kick off once the section scrolls into view.
   useEffect(() => {
-    if (inView && !startedRef.current) {
-      startedRef.current = true;
-      setRunId((n) => n + 1);
-    }
-  }, [inView]);
+    setMounted(true);
+    const updateVisibility = () => setPageVisible(!document.hidden);
+    updateVisibility();
+    document.addEventListener("visibilitychange", updateVisibility);
+    return () => document.removeEventListener("visibilitychange", updateVisibility);
+  }, []);
 
-  // Run (or re-run) the timeline whenever runId / path changes.
   useEffect(() => {
-    if (runId === 0) return; // not started yet
-    if (prefersReducedMotion) {
-      setPhase(3);
-      return;
-    }
-    setPhase(-1);
-    const timers = PHASE_AT.map((at, i) =>
-      window.setTimeout(() => setPhase(i), at),
-    );
-    return () => timers.forEach((t) => window.clearTimeout(t));
-  }, [runId, pathId, prefersReducedMotion]);
+    if (!playing) return;
+    let previous = performance.now();
+    const timer = window.setInterval(() => {
+      const now = performance.now();
+      const delta = now - previous;
+      previous = now;
+      setElapsed((value) => (value + delta) % LOOP_MS);
+    }, 100);
+    return () => window.clearInterval(timer);
+  }, [playing]);
 
-  const replay = () => setRunId((n) => n + 1);
-  const selectPath = (id: PathId) => {
-    if (id === pathId) {
-      replay();
-      return;
-    }
-    setPathId(id);
-    setRunId((n) => n + 1);
+  const replay = () => {
+    setElapsed(0);
+    setPaused(false);
   };
 
-  const toneText = isWarm ? "text-signal-warm" : "text-signal-ok";
-  const toneBorder = isWarm ? "border-signal-warm/50" : "border-signal-ok/45";
-  const toneBg = isWarm ? "bg-signal-warm/10" : "bg-signal-ok/10";
+  const selectPath = (id: PathId) => {
+    if (id !== pathId) {
+      setReadyPath(null);
+      setImageError(false);
+      setPathId(id);
+    }
+    replay();
+  };
+
+  const events = [
+    { title: "Motion detected", detail: "Side entry · person in restricted zone" },
+    { title: classified ? path.classification : "Classifying person…", detail: classified ? path.confidence + " confidence · subject 01" : "Separating person from background motion" },
+    { title: "Access checked", detail: path.context },
+    { title: isWarm ? "Owner notified" : "Event logged", detail: isWarm ? "Event clip attached · response on standby" : "Scheduled arrival · no interruption needed" },
+  ];
 
   return (
     <div ref={sectionRef} className="grid gap-6 lg:grid-cols-[1.25fr_1fr] lg:gap-7">
-      {/* Event feed */}
-      <div className="relative overflow-hidden rounded-2xl border border-border bg-ink-1 shadow-[var(--shadow-2)]">
-        {/* Feed chrome */}
-        <div className="absolute inset-x-0 top-0 z-20 flex items-center justify-between px-4 py-3 font-mono text-[11px] tracking-wide text-text-hi/90">
-          <span className="flex items-center gap-2">
-            <span className="relative flex size-2 items-center justify-center">
-              <span
-                className={cn(
-                  "absolute inline-flex size-2 rounded-full bg-[#e2685f]",
-                  !prefersReducedMotion && "motion-safe:animate-ping",
-                )}
-              />
-              <span className="relative inline-flex size-1.5 rounded-full bg-[#e2685f]" />
-            </span>
-            REC
-          </span>
-          <span className="text-text-hi/70">CAM 02 · SIDE YARD</span>
-        </div>
-
-        <div
-          className="relative aspect-[16/11] w-full overflow-hidden bg-ink-0"
-          role="img"
-          aria-label={`Side yard event visualization showing ${path.classification.toLowerCase()} detection`}
-        >
+      <div className="min-w-0 self-start overflow-hidden rounded-2xl border border-border bg-ink-1 shadow-[var(--shadow-2)]">
+        <div className="relative aspect-[16/11] overflow-hidden bg-ink-0" role={imageError ? "group" : "img"} aria-label={"Illustrative side yard camera demo: " + path.alt.toLowerCase() + ". " + status + "."}>
+          {/* Image and tracking coordinates share a transform so the box stays on the person. */}
           <div
-            aria-hidden
             className="absolute inset-0"
             style={{
-              background:
-                "linear-gradient(135deg, rgba(95,214,187,0.14), transparent 38%), linear-gradient(180deg, rgba(243,238,222,0.06), transparent 52%), #090a07",
+              transform: "scale(" + (reduceMotion ? 1 : 1 + Math.min(clock / 6000, 1) * 0.12) + ")",
+              transformOrigin: "63% 53%",
+              transition: reduceMotion ? "none" : "transform 100ms linear",
             }}
-          />
-          <div
-            aria-hidden
-            className="absolute inset-0 opacity-70"
-            style={{
-              backgroundImage:
-                "linear-gradient(rgba(95,214,187,0.08) 1px, transparent 1px), linear-gradient(90deg, rgba(95,214,187,0.08) 1px, transparent 1px)",
-              backgroundSize: "42px 42px",
-            }}
-          />
-          <div
-            aria-hidden
-            className="absolute inset-0 opacity-[0.11] mix-blend-screen"
-            style={{
-              backgroundImage:
-                "repeating-linear-gradient(0deg, #fff 0px, #fff 1px, transparent 1px, transparent 4px)",
-            }}
-          />
-
-          <div
-            aria-hidden
-            className="absolute left-[7%] top-[20%] h-[34%] w-[36%] rounded-xl border border-text-hi/10 bg-text-hi/[0.035] shadow-[inset_0_1px_0_rgba(255,255,255,0.04)]"
           >
-            <span className="absolute left-3 top-3 font-mono text-[10px] uppercase tracking-wide text-text-low">
-              Residence
-            </span>
-            <span className="absolute bottom-3 right-3 rounded-full border border-border-soft px-2 py-1 font-mono text-[10px] uppercase tracking-wide text-text-low">
-              Locked
-            </span>
-          </div>
-
-          <div
-            aria-hidden
-            className="absolute left-[9%] top-[64%] h-14 w-[86%] -rotate-6 rounded-full border border-accent/20 bg-accent/5"
-          />
-          <div
-            aria-hidden
-            className="absolute left-[53%] top-[27%] h-[46%] w-[34%] rounded-[1.5rem] border border-text-hi/10 bg-ink-0/35"
-          >
-            <span className="absolute left-4 top-4 font-mono text-[10px] uppercase tracking-wide text-text-low">
-              Service lane
-            </span>
-          </div>
-
-          <SceneNode className="left-[15%] top-[28%]" label="Door" />
-          <SceneNode className="left-[42%] top-[58%]" label="Gate" active={reached(0)} />
-          <SceneNode className="left-[70%] top-[43%]" label="Camera" active={reached(1)} />
-          <SceneNode
-            className="left-[64%] top-[70%]"
-            label={path.id === "delivery" ? "Window matched" : "No window"}
-            active={reached(2)}
-            warm={isWarm}
-            hideOnMobile
-          />
-
-          {/* Motion marker over the side-yard walkway */}
-          <AnimatePresence>
-            {reached(0) && (
-              <motion.div
-                aria-hidden
-                className="absolute"
-                style={{ left: "56%", top: "43%", width: "26%", height: "30%" }}
-                initial={prefersReducedMotion ? false : { opacity: 0, scale: 1.08 }}
-                animate={{ opacity: 1, scale: 1 }}
-                exit={{ opacity: 0 }}
-                transition={{ duration: duration.fast / 1000, ease: ease.out }}
-              >
-                <div
-                  className={cn(
-                    "size-full rounded-md border-2 bg-ink-0/20 transition-colors duration-500",
-                    reached(2)
-                      ? isWarm
-                        ? "border-signal-warm/80"
-                        : "border-signal-ok/80"
-                      : "border-accent-bright/80",
-                  )}
-                />
-                <span
-                  className={cn(
-                    "absolute -top-5 left-0 font-mono text-[10px] tracking-wide transition-colors duration-500",
-                    reached(2) ? toneText : "text-accent-bright",
-                  )}
-                >
-                  {reached(2) ? path.classification.toUpperCase() : "SIGNAL LOCK"}
-                </span>
-              </motion.div>
-            )}
-          </AnimatePresence>
-
-          <SignalRail
-            active={reached(1)}
-            isWarm={isWarm}
-            prefersReducedMotion={prefersReducedMotion}
-          />
-
-          <div
-            aria-hidden
-            className={cn(
-              "absolute bottom-3 right-4 z-20 rounded border px-2.5 py-1 font-mono text-[10px] uppercase tracking-wide",
-              reached(2)
-                ? isWarm
-                  ? "border-signal-warm/35 bg-signal-warm/10 text-signal-warm"
-                  : "border-signal-ok/35 bg-signal-ok/10 text-signal-ok"
-                : "border-border-soft bg-ink-0/55 text-text-low",
-            )}
-          >
-            {reached(2) ? path.confidence : "Analyzing"}
-          </div>
-
-          {/* Timestamp */}
-          <div className="absolute bottom-3 left-4 z-20 font-mono text-[11px] text-text-hi/80">
-            {FEED_DATE} · {FEED_TIMESTAMP}
-          </div>
-        </div>
-      </div>
-
-      {/* Control panel */}
-      <div className="flex flex-col rounded-2xl border border-border bg-surface/60 p-5 shadow-[var(--shadow-2)] sm:p-6">
-        <div className="flex items-center justify-between border-b border-border-soft pb-3">
-          <span className="font-mono text-[11px] tracking-wide text-text-low">
-            EVENT · BIRCH HOUSE
-          </span>
-          <span className="font-mono text-[11px] text-text-low">{FEED_TIMESTAMP}</span>
-        </div>
-
-        <div className="flex-1 space-y-4 py-5" aria-live="polite">
-          {/* Trigger */}
-          <Row visible={reached(0)} prefersReducedMotion={prefersReducedMotion}>
-            <p className="text-sm text-text-hi">Motion detected · side yard camera</p>
-          </Row>
-
-          {/* Classifying → classification */}
-          <Row visible={reached(1)} prefersReducedMotion={prefersReducedMotion}>
-            {reached(2) ? (
-              <div
-                className={cn(
-                  "inline-flex items-center gap-2 rounded-full border px-3 py-1.5",
-                  toneBorder,
-                  toneBg,
-                )}
-              >
-                <span className={cn("text-sm font-medium", toneText)}>
-                  {path.classification}
-                </span>
-                <span className="font-mono text-[13px] text-text-mid">
-                  · {path.confidence} confidence
-                </span>
-              </div>
-            ) : (
-              <span className="inline-flex items-center gap-2 rounded-full border border-border-soft bg-bg-1/60 px-3 py-1.5 text-sm text-text-mid">
-                <span
-                  className={cn(
-                    "size-1.5 rounded-full bg-accent-bright",
-                    !prefersReducedMotion && "motion-safe:animate-pulse",
-                  )}
-                  aria-hidden
-                />
-                Classifying…
-              </span>
-            )}
-          </Row>
-
-          {/* Decision */}
-          <Row visible={reached(3)} prefersReducedMotion={prefersReducedMotion}>
-            <div
-              className={cn(
-                "rounded-xl border p-4",
-                toneBorder,
-                toneBg,
-              )}
-            >
-              <div className="flex items-center gap-2">
-                <span
-                  className={cn(
-                    "grid size-5 shrink-0 place-items-center rounded-full",
-                    isWarm ? "bg-signal-warm/20 text-signal-warm" : "bg-signal-ok/20 text-signal-ok",
-                  )}
-                >
-                  <Check size={12} strokeWidth={2.5} aria-hidden />
-                </span>
-                <p className={cn("font-mono text-sm", toneText)}>{path.action}</p>
-              </div>
-              <p className="mt-2 pl-7 text-sm text-text-mid">{path.reasoning}</p>
-            </div>
-          </Row>
-        </div>
-
-        {/* Controls */}
-        <div className="flex items-center justify-between gap-3 border-t border-border-soft pt-4">
-          <div
-            role="group"
-            aria-label="Event path"
-            className="inline-flex rounded-full border border-border-soft bg-bg-1/60 p-0.5"
-          >
-            {paths.map((p) => (
-              <button
-                key={p.id}
-                type="button"
-                aria-pressed={p.id === pathId}
-                onClick={() => selectPath(p.id)}
-                className={cn(
-                  "rounded-full px-3 py-1.5 text-[13px] font-medium transition-colors",
-                  "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60",
-                  p.id === pathId
-                    ? "bg-accent/15 text-text-hi"
-                    : "text-text-low hover:text-text-mid",
-                )}
-              >
-                <span className="sr-only">Show path: </span>
-                {p.label}
-              </button>
-            ))}
-          </div>
-
-          <button
-            type="button"
-            onClick={replay}
-            className={cn(
-              "inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[13px] font-medium text-text-mid transition-colors",
-              "hover:text-text-hi focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60",
-            )}
-          >
-            <RotateCcw size={14} strokeWidth={2} aria-hidden />
-            Replay
-          </button>
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function SceneNode({
-  className,
-  label,
-  active = false,
-  warm = false,
-  hideOnMobile = false,
-}: {
-  className: string;
-  label: string;
-  active?: boolean | null;
-  warm?: boolean;
-  hideOnMobile?: boolean;
-}) {
-  return (
-    <span
-      aria-hidden
-      className={cn(
-        "absolute items-center gap-1.5 rounded-full border px-2 py-1 font-mono text-[10px] uppercase tracking-wide transition-colors duration-500",
-        hideOnMobile ? "hidden sm:inline-flex" : "inline-flex",
-        active
-          ? warm
-            ? "border-signal-warm/45 bg-signal-warm/10 text-signal-warm"
-            : "border-accent/45 bg-accent/10 text-accent-bright"
-          : "border-border-soft bg-ink-0/45 text-text-low",
-        className,
-      )}
-    >
-      <Radio size={11} strokeWidth={2} aria-hidden />
-      {label}
-    </span>
-  );
-}
-
-function SignalRail({
-  active,
-  isWarm,
-  prefersReducedMotion,
-}: {
-  active: boolean | null;
-  isWarm: boolean;
-  prefersReducedMotion: boolean | null;
-}) {
-  const signals = ["Camera", "Access", "Schedule", "Portal"] as const;
-
-  return (
-    <div
-      aria-hidden
-      className="absolute inset-x-4 bottom-10 grid grid-cols-4 gap-2 sm:bottom-11"
-    >
-      {signals.map((signal, index) => {
-        const isLit = active && index < 3;
-        const isDecision = active && index === 3;
-        return (
-          <div key={signal} className="min-w-0">
-            <div
-              className={cn(
-                "h-1.5 rounded-full transition-colors duration-500",
-                isLit || isDecision
-                  ? isWarm && isDecision
-                    ? "bg-signal-warm"
-                    : "bg-accent-bright"
-                  : "bg-border-soft",
-                isDecision && !prefersReducedMotion && "motion-safe:animate-pulse",
-              )}
+            <Image
+              key={pathId + "-" + imageAttempt}
+              src={path.image}
+              alt=""
+              fill
+              sizes="(max-width: 1023px) 100vw, 720px"
+              placeholder="blur"
+              className="object-cover"
+              style={{ filter: "brightness(0.88) contrast(1.08) saturate(0.8)" }}
+              onLoad={() => setReadyPath(pathId)}
+              onError={() => setImageError(true)}
             />
-            <span className="mt-1 block truncate font-mono text-[9px] uppercase tracking-wide text-text-low">
-              {signal}
-            </span>
+            {ready && phase >= 0 && (
+              <div
+                aria-hidden
+                className="absolute border transition-colors duration-300"
+                style={{ left: "55.5%", top: "32%", width: "12%", height: "41%", color: trackingColor, borderColor: trackingColor, boxShadow: "0 0 18px " + trackingColor + "22" }}
+              >
+                {["-left-px -top-px border-l-2 border-t-2", "-right-px -top-px border-r-2 border-t-2", "-bottom-px -left-px border-b-2 border-l-2", "-bottom-px -right-px border-b-2 border-r-2"].map((corner) => (
+                  <span key={corner} className={cn("absolute size-3 border-current", corner)} />
+                ))}
+                <span className="absolute -top-7 right-[-1px] whitespace-nowrap rounded-sm bg-black/80 px-2 py-1 font-mono text-[10px] sm:text-[11px]">
+                  {classified ? path.classification.toUpperCase() + " · " + path.confidence : "PERSON 01 · TRACKING"}
+                </span>
+                {phase === 1 && (
+                  <span className="absolute inset-x-0 h-px bg-accent-bright shadow-[0_0_10px_#5fd6bb]" style={{ top: Math.min((clock - PHASE_AT[1]) / (PHASE_AT[2] - PHASE_AT[1]), 1) * 100 + "%" }} />
+                )}
+                <span className="absolute -bottom-5 right-0 whitespace-nowrap bg-black/70 px-1 font-mono text-[9px] sm:text-[10px]">
+                  {decided ? (isWarm ? "ACCESS UNVERIFIED" : "ACCESS MATCHED") : "SUBJECT 01"}
+                </span>
+              </div>
+            )}
           </div>
-        );
-      })}
-    </div>
-  );
-}
 
-/**
- * A single timeline row. Animates in when `visible`; in reduced motion it simply
- * renders (or not) with no transition.
- */
-function Row({
-  visible,
-  prefersReducedMotion,
-  children,
-}: {
-  visible: boolean;
-  prefersReducedMotion: boolean | null;
-  children: React.ReactNode;
-}) {
-  if (prefersReducedMotion) {
-    return visible ? <div>{children}</div> : null;
-  }
-  return (
-    <AnimatePresence mode="wait">
-      {visible && (
-        <motion.div
-          initial={{ opacity: 0, y: 8 }}
-          animate={{ opacity: 1, y: 0 }}
-          exit={{ opacity: 0 }}
-          transition={{ duration: duration.normal / 1000, ease: ease.out }}
-        >
-          {children}
-        </motion.div>
-      )}
-    </AnimatePresence>
+          <div aria-hidden className="pointer-events-none absolute inset-0" style={{ background: "linear-gradient(180deg, rgba(0,0,0,.62), transparent 22%, transparent 72%, rgba(0,0,0,.85)), radial-gradient(ellipse, transparent 45%, rgba(0,0,0,.28))" }} />
+          <div aria-hidden className="pointer-events-none absolute inset-0 opacity-[0.055]" style={{ backgroundImage: "repeating-linear-gradient(0deg, #fff 0px, #fff 1px, transparent 1px, transparent 4px)" }} />
+
+          <div aria-hidden className="absolute inset-x-0 top-0 flex items-center justify-between gap-2 p-4 font-mono text-[10px] text-white/90 sm:text-xs">
+            <span className="flex items-center gap-2"><span className={cn("size-1.5 rounded-full bg-[#e2685f]", playing && "motion-safe:animate-pulse")} /> REC <span className="ml-1 rounded border border-white/25 px-1.5 py-0.5 text-white/70">DEMO</span></span>
+            <span>CAM 02 · SIDE YARD</span>
+          </div>
+
+          {ready && decided && (
+            <div aria-hidden className={cn("absolute bottom-14 left-4 hidden items-center gap-2 rounded-md border bg-black/75 px-2.5 py-2 font-mono text-xs sm:flex", toneBorder, toneText)}>
+              <ShieldCheck size={14} />
+              {isWarm ? "Unverified access · owner alerted" : "Scheduled delivery · event logged"}
+            </div>
+          )}
+
+          <div aria-hidden className="absolute inset-x-0 bottom-0 flex items-end justify-between gap-2 p-4 font-mono text-[10px] text-white/85 sm:text-xs">
+            <span>MAY 28 · {timestamp}</span>
+            <span className="hidden sm:inline">{classified ? "SUBJECT LOCKED" : "PERIMETER ARMED"}</span>
+          </div>
+
+          {imageError && (
+            <div className="absolute inset-0 z-30 flex flex-col items-center justify-center gap-3 bg-ink-0 p-6 text-center">
+              <p className="text-sm text-text-mid">The demo scene could not load.</p>
+              <button type="button" onClick={() => { setImageError(false); setReadyPath(null); setImageAttempt((value) => value + 1); }} className="rounded-md border border-border px-4 py-2 text-sm text-text-hi focus-visible:outline-2 focus-visible:outline-accent">Reload scene</button>
+            </div>
+          )}
+        </div>
+
+        <div className="flex items-center justify-between gap-3 px-4 py-3 text-xs text-text-mid">
+          <span className="flex items-center gap-2"><ScanLine size={14} className="text-accent-bright" aria-hidden /> {reduceMotion ? "Static preview" : paused ? "Playback paused" : "Demo playback · auto loop"}</span>
+          <span className="font-mono tabular-nums">{String(Math.floor(clock / 1000)).padStart(2, "0")} / 14s</span>
+        </div>
+        <div aria-hidden className="h-0.5 bg-border-soft"><div className="h-full bg-accent-bright/70" style={{ width: clock / LOOP_MS * 100 + "%" }} /></div>
+      </div>
+
+      <div className="flex min-w-0 flex-col rounded-2xl border border-border bg-surface/60 p-5 shadow-[var(--shadow-2)] sm:p-6">
+        <div className="flex items-center justify-between gap-3 border-b border-border-soft pb-3">
+          <span className="font-mono text-xs text-text-mid">EVENT · BIRCH HOUSE</span>
+          <span className={cn("flex items-center gap-1.5 font-mono text-xs", decided ? toneText : "text-text-mid")}><span className="size-1.5 rounded-full bg-current" aria-hidden /> {decided ? (isWarm ? "Attention required" : "Resolved") : "Monitoring"}</span>
+        </div>
+
+        <div className="flex-1 py-5">
+          <p className="text-base text-text-hi">{phase >= 0 ? "Motion detected at the side entry." : "Watching the side entry."}</p>
+          <div className={cn("mt-4 inline-flex min-h-10 flex-wrap items-center gap-x-2 gap-y-1 rounded-full border px-3 py-2", classified ? cn(toneBorder, toneBg) : "border-border-soft bg-ink-0/30")}>
+            <span className={cn("text-sm font-medium", classified ? toneText : "text-text-mid")}>{classified ? path.classification : phase >= 1 ? "Classifying person…" : "Waiting for motion"}</span>
+            {classified && <span className="font-mono text-xs text-text-mid">· {path.confidence} confidence</span>}
+          </div>
+
+          <ol className="my-5 space-y-4" aria-label="Event analysis">
+            {events.map((event, index) => (
+              <li key={STEPS[index]} className={cn("flex items-start gap-3", index > phase && "opacity-35")}>
+                <span className={cn("mt-0.5 grid size-5 shrink-0 place-items-center rounded-full border", index <= phase ? cn(toneBorder, toneText) : "border-border-strong text-text-low")} aria-hidden>{index < phase || decided ? <Check size={11} /> : <span className="size-1 rounded-full bg-current" />}</span>
+                <div className="min-w-0 flex-1"><p className="text-sm text-text-hi">{event.title}</p><p className="mt-0.5 text-xs leading-relaxed text-text-mid">{event.detail}</p></div>
+                <span className="pt-0.5 font-mono text-[11px] tabular-nums text-text-low">+{(PHASE_AT[index] / 1000).toFixed(1)}s</span>
+              </li>
+            ))}
+          </ol>
+
+          <div className={cn("min-h-24 rounded-xl border p-4", decided ? cn(toneBorder, toneBg) : "border-border-soft bg-ink-0/20")}>
+            <p className={cn("text-sm font-medium", decided ? toneText : "text-text-mid")}>{decided ? path.action : "Reviewing the event…"}</p>
+            <p className="mt-1.5 text-xs leading-relaxed text-text-mid">{decided ? path.reasoning : "Camera activity is checked against the property’s access schedule."}</p>
+          </div>
+        </div>
+
+        <div className="space-y-4 border-t border-border-soft pt-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div role="group" aria-label="Event scenario" className="inline-flex rounded-full border border-border-soft bg-ink-0/25 p-0.5">
+              {(["unknown", "delivery"] as const).map((id) => (
+                <button key={id} type="button" aria-pressed={id === pathId} onClick={() => selectPath(id)} className={cn("min-h-10 rounded-full px-3 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60 sm:text-[13px]", id === pathId ? "bg-accent/15 text-text-hi" : "text-text-mid hover:text-text-hi")}>
+                  <span className="sr-only">Show scenario: </span>{paths[id].label}
+                </button>
+              ))}
+            </div>
+            <div className="flex items-center gap-1">
+              <button type="button" aria-label={paused || reduceMotion ? "Play demo" : "Pause demo"} onClick={() => { if (reduceMotion) { setMotionRequested(true); replay(); } else { setPaused((value) => !value); } }} className="grid size-10 place-items-center rounded-full text-text-mid hover:bg-accent/10 hover:text-text-hi focus-visible:outline-2 focus-visible:outline-accent">{paused || reduceMotion ? <Play size={15} aria-hidden /> : <Pause size={15} aria-hidden />}</button>
+              <button type="button" onClick={replay} className="flex min-h-10 items-center gap-1.5 rounded-full px-2 text-xs text-text-mid hover:text-text-hi focus-visible:outline-2 focus-visible:outline-accent"><RotateCcw size={14} aria-hidden /> Replay</button>
+            </div>
+          </div>
+          <p className="text-[11px] leading-relaxed text-text-low">Illustrative demo. No live monitoring or notifications.</p>
+        </div>
+      </div>
+      <p className="sr-only" role="status" aria-live="polite" aria-atomic="true">{status}</p>
+    </div>
   );
 }
